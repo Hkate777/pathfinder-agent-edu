@@ -34,7 +34,7 @@ PATHFINDER_STUDENT_ID=student-01
 ## 验收命令
 
 ```bash
-python -m unittest discover -s tests              # 83 项（语义依赖缺失时跳过 4 项）
+python -m unittest discover -s tests              # 105 项（语义依赖缺失时跳过 4 项）
 python eval.py --set samples
 python eval.py --set challenge
 python eval.py --set held_out

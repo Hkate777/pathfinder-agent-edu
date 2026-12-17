@@ -321,6 +321,74 @@ def list_classes(conn: sqlite3.Connection) -> List[str]:
     )]
 
 
+def list_students(conn: sqlite3.Connection, class_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    if class_id:
+        rows = conn.execute(
+            "SELECT id, grade, class_id FROM students WHERE class_id=? ORDER BY id", (class_id,)
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT id, grade, class_id FROM students ORDER BY id").fetchall()
+    return [{"id": r["id"], "grade": r["grade"], "class_id": r["class_id"]} for r in rows]
+
+
+def import_roster(conn: sqlite3.Connection, rows: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Upsert a class roster in one transaction.
+
+    Each row: {student_id, class_id?, grade?}. Blank student_ids are ignored.
+    Later rows for the same student overwrite earlier ones, so a re-import is
+    idempotent and can move a student between classes. Returns counts of
+    inserted / updated rows.
+    """
+    clean: Dict[str, Dict[str, Optional[str]]] = {}
+    for row in rows:
+        sid = str(row.get("student_id", "")).strip()
+        if not sid:
+            continue
+        class_id = str(row.get("class_id", "") or "").strip() or None
+        grade = str(row.get("grade", "") or "").strip() or None
+        clean[sid] = {"class_id": class_id, "grade": grade}
+    inserted = 0
+    updated = 0
+    with conn:
+        for sid, values in clean.items():
+            exists = conn.execute("SELECT 1 FROM students WHERE id=?", (sid,)).fetchone()
+            conn.execute(
+                """INSERT INTO students (id, grade, class_id) VALUES (?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET grade=excluded.grade, class_id=excluded.class_id""",
+                (sid, values["grade"], values["class_id"]),
+            )
+            if exists:
+                updated += 1
+            else:
+                inserted += 1
+    return {"inserted": inserted, "updated": updated, "total": len(clean)}
+
+
+def parse_roster_csv(text: str) -> List[Dict[str, str]]:
+    """Parse CSV lines of 'student_id,class_id[,grade]' with optional header.
+
+    Tolerant of a BOM, blank lines and whitespace. Malformed lines (missing
+    student_id) are skipped by import_roster, so this never raises on input.
+    """
+    import csv
+    from io import StringIO
+
+    rows: List[Dict[str, str]] = []
+    reader = csv.reader(StringIO(text.lstrip("\ufeff")))
+    for cells in reader:
+        if not cells or not any(c.strip() for c in cells):
+            continue
+        cells = [c.strip() for c in cells]
+        if cells[0].lower() in ("student_id", "student id", "id", "学生编号"):
+            continue  # header
+        rows.append({
+            "student_id": cells[0],
+            "class_id": cells[1] if len(cells) > 1 else "",
+            "grade": cells[2] if len(cells) > 2 else "",
+        })
+    return rows
+
+
 DETAILS = """
 SELECT m.*, s.class_id, d.explanation, d.grounding_score, d.source,
        COALESCE(o.knowledge_point_id, m.knowledge_point_id) AS effective_kp,
@@ -372,6 +440,52 @@ def save_review(conn: sqlite3.Connection, mistake_id: int, decision: str, note: 
         (mistake_id, decision, note.strip(), utc_now().isoformat(timespec="seconds")),
     )
     conn.commit()
+    return cur.rowcount == 1
+
+
+def save_reviews_batch(conn: sqlite3.Connection, items: List[Dict[str, Any]]) -> int:
+    """Save many reviews in one transaction; already-reviewed rows are skipped.
+
+    Each item: {mistake_id, decision, note, kp_override?}. Validation happens
+    for the whole batch before any write, so one bad item aborts nothing-or-all
+    cleanly. Returns the number of rows actually inserted.
+    """
+    for item in items:
+        if item.get("decision") not in ("confirmed", "rejected"):
+            raise ValueError("decision must be confirmed or rejected")
+        if not str(item.get("note", "")).strip():
+            raise ValueError("a teacher note is required for every review")
+    now = utc_now().isoformat(timespec="seconds")
+    saved = 0
+    with conn:
+        for item in items:
+            mid = int(item["mistake_id"])
+            cur = conn.execute(
+                """INSERT INTO teacher_reviews (mistake_id, decision, note, reviewed_at)
+                   SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM mistakes WHERE id=?)
+                     AND NOT EXISTS (SELECT 1 FROM teacher_reviews WHERE mistake_id=?)""",
+                (mid, item["decision"], str(item["note"]).strip(), now, mid, mid),
+            )
+            if cur.rowcount == 1:
+                saved += 1
+                kp = item.get("kp_override")
+                if kp:
+                    conn.execute(
+                        """INSERT INTO teacher_kp_override (mistake_id, knowledge_point_id, decided_at)
+                           VALUES (?, ?, ?)
+                           ON CONFLICT(mistake_id) DO UPDATE SET
+                             knowledge_point_id=excluded.knowledge_point_id,
+                             decided_at=excluded.decided_at""",
+                        (mid, kp, now),
+                    )
+    return saved
+
+
+def undo_review(conn: sqlite3.Connection, mistake_id: int) -> bool:
+    """Return a reviewed case to pending, dropping its teacher KP override too."""
+    with conn:
+        cur = conn.execute("DELETE FROM teacher_reviews WHERE mistake_id=?", (mistake_id,))
+        conn.execute("DELETE FROM teacher_kp_override WHERE mistake_id=?", (mistake_id,))
     return cur.rowcount == 1
 
 
@@ -428,6 +542,12 @@ def gap_profile(conn: sqlite3.Connection, student_id: str) -> List[Dict[str, Any
 
 
 def repeat_error_rate(conn: sqlite3.Connection, student_id: Optional[str] = None, window_days: int = 14) -> Dict[str, Any]:
+    """Legacy wiring metric: share of knowledge points seen more than once.
+
+    Kept for backward compatibility with the offline eval contract. It is a
+    weak construct — a student who only ever errs once per point scores 0 —
+    so the UI uses remediation_relapse_rate instead.
+    """
     since = (utc_now() - timedelta(days=window_days)).isoformat(timespec="seconds")
     params: List[Any] = [since]
     where = "WHERE julianday(m.created_at) >= julianday(?) AND r.decision IS NOT 'rejected'"
@@ -451,6 +571,67 @@ def repeat_error_rate(conn: sqlite3.Connection, student_id: Optional[str] = None
         "repeat_knowledge_points": repeat_points,
         "repeat_error_rate": round(repeat_points / points, 4) if points else 0.0,
         "observations": total,
+    }
+
+
+def remediation_relapse_rate(
+    conn: sqlite3.Connection, student_id: Optional[str] = None, window_days: int = 14,
+) -> Dict[str, Any]:
+    """Relapse after remediation: fails / chances that follow a verified pass.
+
+    Construct: for each knowledge point, take the FIRST verified pass inside
+    the window as the remediation moment. Only attempts logged strictly after
+    that moment are count as "chances"; a fail among them is a relapse. Points
+    that were never passed are excluded — they have no remediation, so they
+    cannot relapse. This removes the old metric's perverse incentive where a
+    student who barely practised scored 0%.
+
+    Unknown CAS verdicts are excluded from both sides: an unsupported answer
+    is not evidence of either mastery or relapse. When no post-remediation
+    chances exist, ``opportunities`` is 0 and callers should show "—" rather
+    than 0%.
+    """
+    since = (utc_now() - timedelta(days=window_days)).isoformat(timespec="seconds")
+    params: List[Any] = [since]
+    where = "WHERE a.logged_at >= ?"
+    if student_id:
+        where += " AND m.student_id=?"
+        params.append(student_id)
+    rows = conn.execute(
+        f"""SELECT m.student_id sid,
+                   COALESCE(o.knowledge_point_id, m.knowledge_point_id) kp,
+                   a.verdict verdict, a.logged_at logged_at
+            FROM practice_attempts a
+            JOIN mistakes m ON m.id=a.mistake_id
+            LEFT JOIN teacher_kp_override o ON o.mistake_id=m.id
+            {where}
+            ORDER BY m.student_id, kp, a.logged_at, a.id""",
+        params,
+    ).fetchall()
+
+    points: Dict[tuple[str, str], List[str]] = {}
+    for row in rows:
+        if row["verdict"] == "unknown" or not row["kp"]:
+            continue
+        points.setdefault((row["sid"], row["kp"]), []).append(row["verdict"])
+
+    opportunities = 0
+    relapses = 0
+    remediated_points = 0
+    for verdicts in points.values():
+        first_pass = next((i for i, v in enumerate(verdicts) if v == "pass"), None)
+        if first_pass is None:
+            continue
+        remediated_points += 1
+        after = verdicts[first_pass + 1:]
+        opportunities += len(after)
+        relapses += sum(1 for v in after if v == "fail")
+    return {
+        "window_days": window_days,
+        "remediated_points": remediated_points,
+        "opportunities": opportunities,
+        "relapses": relapses,
+        "relapse_rate": round(relapses / opportunities, 4) if opportunities else 0.0,
     }
 
 

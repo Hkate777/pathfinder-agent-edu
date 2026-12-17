@@ -32,19 +32,24 @@ from store import (
     completed_practice,
     connect,
     gap_profile,
+    import_roster,
     init_db,
     list_classes,
+    list_students,
     mastery,
+    parse_roster_csv,
     mistake_details,
     mistake_history,
     practice_on,
     record_attempt,
     record_practice,
     register_student,
-    repeat_error_rate,
+    remediation_relapse_rate,
     review_cases,
     save_kp_override,
     save_review,
+    save_reviews_batch,
+    undo_review,
 )
 import ui
 from verifier import verify_work
@@ -73,6 +78,7 @@ PROVIDER_ERRORS = {
     LLMResponseError: ("模型返回了无法读取的结果", "请重试，或在 .env 中更换兼容的模型。"),
 }
 REVIEW_LABELS = {"confirmed": "已确认", "rejected": "退回补充"}
+BATCH_REVIEW_LIMIT = 30  # clear a low-risk queue in one interaction
 
 
 @st.cache_data
@@ -490,12 +496,12 @@ def render_history(pipe, conn, student_id: str, photo_dir: Path) -> None:
     ui.heading("错题档案", "查看历史诊断、知识薄弱点和教师复核意见。")
     rows = mistake_history(conn, student_id, pipe.cfg.confidence_review)
     profile = gap_profile(conn, student_id)
-    repeat = repeat_error_rate(conn, student_id)
+    relapse = remediation_relapse_rate(conn, student_id)
     ui.stats([
         ("已记录错题", str(len(rows)), "当前学生"),
         ("已映射知识点", str(len(profile)), "历史累计"),
-        ("14 天重复错误率", f"{repeat['repeat_error_rate']:.0%}" if repeat["observations"] else "—",
-         f"{repeat['repeat_knowledge_points']} / {repeat['distinct_knowledge_points']} 个近期知识点"),
+        ("补救后再犯率", f"{relapse['relapse_rate']:.0%}" if relapse["opportunities"] else "—",
+         f"{relapse['relapses']} / {relapse['opportunities']} 次补救后作答 · 近{relapse['window_days']}天"),
     ])
     if not rows:
         ui.empty("还没有错题记录", "从诊断台提交一道错题，结果会保存在这里。", symbol="▤")
@@ -548,6 +554,32 @@ def render_class(pipe, conn) -> None:
             ui.heatmap(heat)
         else:
             ui.empty("这个范围还没有已映射错题", "学生提交并匹配到课程知识点后，热力图会自动更新。", symbol="▦")
+
+    with st.expander("班级名册", expanded=False):
+        st.caption("批量导入学生与班级，替代逐个手填。格式：学生编号, 班级[, 年级]，每行一条；可用 CSV 表头 student_id,class_id,grade。重复编号以最后一行为准。")
+        roster_text = st.text_area(
+            "粘贴名册（CSV）", height=140,
+            placeholder="student_id,class_id,grade\nS001,1A,F1\nS002,1A,F1\nS003,1B,F2",
+            key="roster_import_text",
+        )
+        if st.button("导入名册", key="roster_import_btn", icon=":material/upload_file:"):
+            parsed = parse_roster_csv(roster_text)
+            if not parsed:
+                st.error("没有解析出有效记录（至少需要“学生编号”列）。")
+            else:
+                result = import_roster(conn, parsed)
+                st.session_state.workspace_notice = (
+                    f"名册已导入：新增 {result['inserted']} 人、更新 {result['updated']} 人。"
+                )
+                st.rerun()
+        students = list_students(conn)
+        if students:
+            st.caption(f"当前名册共 {len(students)} 人，涉及 {len(list_classes(conn))} 个班级。")
+            st.dataframe(
+                [{"学生编号": s["id"], "班级": s["class_id"] or "—", "年级": s["grade"] or "—"}
+                 for s in students[:200]],
+                hide_index=True, width="stretch",
+            )
     st.button("查看复核队列", on_click=navigate, args=("review",), icon=":material/fact_check:")
 
 
@@ -565,6 +597,52 @@ def render_review(pipe, conn, photo_dir: Path) -> None:
         return
 
     choices = {row["id"]: row for row in rows}
+    if resolved:
+        # Processed queue: allow a mistaken decision to be undone in one click.
+        undo_id = st.selectbox(
+            "选择已处理记录", list(choices),
+            format_func=lambda mid: f"#{mid} · {choices[mid]['student_id']} · {REVIEW_LABELS.get(choices[mid]['decision'], '')}",
+        )
+        row = choices[undo_id]
+        with st.container(key="profile_panel"):
+            show_case(row, photo_dir=photo_dir, teacher=True)
+        if st.button("撤回复核（恢复为待处理）", key=f"undo_{undo_id}", icon=":material/undo:"):
+            if undo_review(conn, undo_id):
+                st.session_state.workspace_notice = "已撤回复核，记录回到待处理队列。"
+                st.rerun()
+            else:
+                st.error("该记录没有可撤回的复核意见。")
+        return
+
+    # Pending queue: single-case review + optional batch mode.
+    batch_mode = st.toggle("批量复核", key="review_batch_mode",
+                           help="一次勾选多条、共用同一处理意见和备注，适合清空低风险队列。")
+    if batch_mode:
+        st.caption(f"最多勾选 {BATCH_REVIEW_LIMIT} 条；已复核的记录不会重复写入。")
+        pickable = list(choices)[:BATCH_REVIEW_LIMIT]
+        checked = st.multiselect(
+            "勾选要复核的错题", pickable,
+            format_func=lambda mid: f"#{mid} · {choices[mid]['student_id']} · {ui.topic(choices[mid]['knowledge_point_id'])}",
+        )
+        with st.form("review_batch", border=False):
+            decision = st.radio("批量处理意见", ["confirmed", "rejected"], horizontal=True,
+                                format_func=REVIEW_LABELS.get, key="batch_decision")
+            note = st.text_area("统一教师备注（对勾选的每一条都适用）",
+                                placeholder="例如：已逐条核对原题，步骤断点判读一致", max_chars=2000,
+                                key="batch_note")
+            if st.form_submit_button(f"批量保存（{len(checked)} 条）", type="primary", disabled=not checked):
+                if not note.strip():
+                    st.error("请填写教师备注。")
+                else:
+                    items = [{"mistake_id": mid, "decision": decision, "note": note}
+                             for mid in checked]
+                    saved = save_reviews_batch(conn, items)
+                    st.session_state.workspace_notice = f"已批量复核 {saved} 条。" if saved else "所选记录均已有复核意见。"
+                    st.rerun()
+        if len(choices) > BATCH_REVIEW_LIMIT:
+            st.caption(f"批量模式显示最近 {BATCH_REVIEW_LIMIT} 条；其余请用单条复核处理。")
+        return
+
     selected = st.selectbox(
         "选择错题", list(choices),
         format_func=lambda mid: f"#{mid} · {choices[mid]['student_id']} · {ui.topic(choices[mid]['knowledge_point_id'])}",
@@ -572,8 +650,6 @@ def render_review(pipe, conn, photo_dir: Path) -> None:
     with st.container(key="profile_panel"):
         row = choices[selected]
         show_case(row, photo_dir=photo_dir, teacher=True)
-        if resolved:
-            return
         knowledge_points = [node["id"] for node in pipe.nodes]
         current_kp = row["effective_kp"]
         with st.form(f"review_{selected}", border=False):
