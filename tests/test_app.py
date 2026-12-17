@@ -26,4 +26,5 @@ class TestApp(unittest.TestCase):
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM mistakes").fetchone()[0], 1)
                 next(button for button in app.button if button.label == "复习路径").click().run()
                 self.assertFalse(app.exception)
-                self.assertEqual([button.label for button in app.button].count("已掌握"), 3)
+                self.assertGreaterEqual([button.label for button in app.button].count("提交作答"), 3)
+                self.assertNotIn("已掌握", [button.label for button in app.button])

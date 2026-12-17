@@ -25,6 +25,7 @@ from store import (
     add_mistake, completed_practice, connect, find_submission, gap_profile, init_db,
     mistake_history, parse_timestamp, record_submission, utc_now,
 )
+from verifier import verify_work
 from vision import RETAKE_MESSAGE, ParseResult, from_sample, from_text, parse_photo
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -32,8 +33,11 @@ LOG = logging.getLogger(__name__)
 
 
 class Pipeline:
-    def __init__(self, cfg: Optional[Config] = None, provider=None, grounder=None, force_offline: bool = False):
+    def __init__(self, cfg: Optional[Config] = None, provider=None, grounder=None, force_offline: bool = False,
+                 *, use_hint: Optional[bool] = None):
         self.cfg = cfg or Config.from_env()
+        if use_hint is not None:
+            self.cfg.use_hint = use_hint
         self.provider = provider or get_provider(self.cfg, force_offline=force_offline)
         if grounder is None:
             nodes, matchers = load_kb(
@@ -99,71 +103,116 @@ class Pipeline:
             explanation = None
         needs_review = broken_step is None or confidence < self.cfg.confidence_review
 
-        query = " ; ".join([parsed.question] + parsed.steps)
-        hint = raw.get("knowledge_point_hint") if broken_step else ""
-        ground = self.grounder.ground(query, hint=hint if isinstance(hint, str) else "")
-        self._step("ground", {"knowledge_point": ground.knowledge_point, "score": ground.score, "unmapped": ground.unmapped})
-
-        node = ground.node
-        items = list(node.get("items", [])) if node else []
-        practice = [f"{item['id']} ({item['difficulty']})" for item in items[:3]]
-
-        if not node:
-            message = (
-                f"No knowledge point in the syllabus matched this work (best score {ground.score} "
-                f"< threshold {ground.threshold}). Reported as unmapped rather than guessed — "
-                "please tell us the chapter or textbook."
-            )
+        # Deterministic CAS evidence. It never overrides the diagnosis silently:
+        # it can confirm a breakpoint, expose one the model missed, or flag a
+        # contradiction (CAS says pass, model says broken) for teacher review.
+        cas = verify_work(parsed.question, parsed.steps) if self.cfg.cas_verify else None
+        cas_verdicts = [v.verdict for v in cas.verdicts] if cas else []
+        cas_first_fail = cas.first_fail if cas else None
+        if cas:
+            self._step("cas", cas.to_dict())
+        broken_index = next(
+            (i for i, step in enumerate(parsed.steps)
+             if broken_step is not None and step.strip() == broken_step.strip()),
+            None,
+        )
+        cas_conflict = bool(broken_index is not None and cas_verdicts[broken_index] == "pass")
+        all_cas_pass = bool(cas_verdicts) and len(cas_verdicts) == len(parsed.steps) and all(
+            verdict == "pass" for verdict in cas_verdicts
+        )
+        # A correct submission needs BOTH no cited breakpoint and clean CAS
+        # verdicts. A model claiming "correct" without CAS support is demoted.
+        is_correct = broken_step is None and all_cas_pass and error_type in ("correct", "procedural")
+        if is_correct:
+            error_type = "correct"
+            confidence = 1.0
+            explanation = "所有步骤通过确定性判分（SymPy），未记为错题。"
+            needs_review = False
+            confidence_source = "cas"
         else:
-            message = None
+            confidence_source = "self_reported"
+            if error_type == "correct":
+                error_type = "procedural"
+            if cas_conflict:
+                needs_review = True
+                note = "确定性判分认为被指认步骤成立，请教师复核。"
+                explanation = f"{explanation} {note}".strip() if explanation else note
+
+        node = None
+        items: List[Dict[str, Any]] = []
+        practice: List[str] = []
+        schedule: List[Dict[str, Any]] = []
+        message = None
+        ground = None
+        if not is_correct:
+            query = " ; ".join([parsed.question] + parsed.steps)
+            # Hint ablation: the rule route used the model's hint as an extra
+            # evidence token; semantic routes already drop it. Evaluations can
+            # disable it globally to measure confirmation bias.
+            hint = raw.get("knowledge_point_hint") if broken_step and self.cfg.use_hint else ""
+            ground = self.grounder.ground(query, hint=hint if isinstance(hint, str) else "")
+            self._step("ground", {"knowledge_point": ground.knowledge_point, "score": ground.score,
+                                  "unmapped": ground.unmapped})
+            node = ground.node
+            items = list(node.get("items", [])) if node else []
+            practice = [f"{item['id']} ({item['difficulty']})" for item in items[:3]]
+            schedule = initial_path(items)
+            if not node:
+                message = (
+                    f"No knowledge point in the syllabus matched this work (best score {ground.score} "
+                    f"< threshold {ground.threshold}). Reported as unmapped rather than guessed — "
+                    "please tell us the chapter or textbook."
+                )
 
         # Honest failure accounting: unmapped diagnoses are recorded too (grounded=0),
         # so the unmapped share of uploads is measurable instead of invisible.
+        # Correct work is deliberately NOT stored — it must not pollute gap
+        # profiles, heatmaps or repeat-error metrics.
         mistake_id = None
         duplicate = False
-        schedule = initial_path(items)
         plan: List[Dict[str, Any]] = []
         if save:
             with closing(connect(os.path.join(ROOT, self.cfg.db_path))) as conn, conn:
                 init_db(conn)
-                existing = find_submission(conn, submission_key) if submission_key else None
-                if existing is not None:
-                    mistake_id = existing
-                    duplicate = True
-                else:
-                    mistake_id = add_mistake(
-                        conn,
-                        {
-                            "student_id": student_id,
-                            "image_path": image_path,
-                            "question_text": parsed.question,
-                            "steps": parsed.steps,
-                            "broken_step": broken_step,
-                            "error_type": error_type,
-                            "knowledge_point_id": node["id"] if node else None,
-                            "confidence": confidence,
-                            "grounded": bool(node),
-                            "provider": self.provider.name,
-                        },
-                        details={
-                            "explanation": explanation,
-                            "grounding_score": ground.score,
-                            "needs_review": needs_review,
-                            "source": source,
-                        },
-                        commit=False,
-                    )
-                    if submission_key:
-                        record_submission(conn, submission_key, mistake_id)
+                if not is_correct:
+                    existing = find_submission(conn, submission_key) if submission_key else None
+                    if existing is not None:
+                        mistake_id = existing
+                        duplicate = True
+                    else:
+                        mistake_id = add_mistake(
+                            conn,
+                            {
+                                "student_id": student_id,
+                                "image_path": image_path,
+                                "question_text": parsed.question,
+                                "steps": parsed.steps,
+                                "broken_step": broken_step,
+                                "error_type": error_type,
+                                "knowledge_point_id": node["id"] if node else None,
+                                "confidence": confidence,
+                                "grounded": bool(node),
+                                "provider": self.provider.name,
+                            },
+                            details={
+                                "explanation": explanation,
+                                "grounding_score": ground.score if ground else 0.0,
+                                "needs_review": needs_review,
+                                "source": source,
+                            },
+                            commit=False,
+                        )
+                        if submission_key:
+                            record_submission(conn, submission_key, mistake_id)
                 plan = self.review_plan(conn, student_id)
 
         result = {
-            "status": "ok",
+            "status": "correct" if is_correct else "ok",
             "question": parsed.question,
             "steps": parsed.steps,
             "broken_step": broken_step,
             "error_type": error_type,
-            "knowledge_point": ground.knowledge_point,
+            "knowledge_point": ground.knowledge_point if ground else None,
             "confidence": confidence,
             "explanation": explanation,
             "remediation": node.get("remediation") if node else None,
@@ -173,12 +222,16 @@ class Pipeline:
             "message": message,
             "mistake_id": mistake_id,
             "flags": {
-                "unmapped": ground.unmapped,
+                "unmapped": bool(ground and ground.unmapped),
                 "needs_teacher_review": needs_review,
                 "provider": self.provider.name,
-                "grounding_score": ground.score,
-                "threshold": ground.threshold,
+                "grounding_score": ground.score if ground else 0.0,
+                "threshold": ground.threshold if ground else self.cfg.grounding_threshold,
                 "duplicate": duplicate,
+                "confidence_source": confidence_source,
+                "cas_first_fail": cas_first_fail,
+                "cas_verdicts": cas_verdicts,
+                "cas_conflict": cas_conflict,
                 "elapsed_s": round(time.time() - t0, 3),
             },
         }
@@ -234,6 +287,7 @@ class Pipeline:
                 repeat_count=entry["repeat_count"],
                 days_since=entry["days_since"],
                 cleared_count=entry["cleared_count"],
+                mastery=entry.get("mastery"),
                 items=node.get("items", []),
                 completed_items=completed.get(row["id"], set()),
             ))

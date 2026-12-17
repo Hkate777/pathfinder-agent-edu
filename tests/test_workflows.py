@@ -51,16 +51,26 @@ class TestWorkflows(unittest.TestCase):
         self.assertTrue(result["flags"]["needs_teacher_review"])
         self.assertTrue(all(not day["items"] for day in result["plan"]))
 
-    def test_correct_expansion_does_not_trigger_the_dropped_factor_rule(self):
+    def test_correct_expansion_is_recorded_as_correct_not_a_mistake(self):
         correct = from_text(self.parsed.question, ["2x + 6 = 4x - 6", "x = 6"])
-        result = self.pipe.run(correct, save=False)
+        result = self.pipe.run(correct, student_id="correct-learner")
+        self.assertEqual(result["status"], "correct")
+        self.assertEqual(result["error_type"], "correct")
         self.assertIsNone(result["broken_step"])
-        self.assertTrue(result["flags"]["needs_teacher_review"])
+        self.assertFalse(result["flags"]["needs_teacher_review"])
+        self.assertEqual(result["flags"]["cas_verdicts"], ["pass", "pass"])
+        self.assertIsNone(result["mistake_id"])
+        self.assertEqual(result["practice"], [])
+        with connect(self.cfg.db_path) as conn:
+            self.addCleanup(conn.close)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM mistakes").fetchone()[0], 0)
 
-    def test_correct_fraction_sum_does_not_trigger_the_same_denominator_rule(self):
-        result = self.pipe.run(from_text("Compute 1/2 + 1/3", ["1/2 + 1/3 = 5/6"]), save=False)
-        self.assertIsNone(result["broken_step"])
-        self.assertTrue(result["flags"]["needs_teacher_review"])
+    def test_correct_fraction_sum_is_recorded_as_correct(self):
+        result = self.pipe.run(from_text("Compute 1/2 + 1/3", ["1/2 + 1/3 = 5/6"]),
+                               student_id="correct-learner")
+        self.assertEqual(result["status"], "correct")
+        self.assertEqual(result["flags"]["cas_verdicts"], ["pass"])
+        self.assertIsNone(result["mistake_id"])
 
     def test_rule_baseline_reports_the_first_matching_step(self):
         steps = ["1/2 + 1/3 = 2/5", "(a+b)^2 = a^2 + b^2"]

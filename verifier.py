@@ -1,6 +1,6 @@
 """Step-level verification with SymPy — deterministic evidence, never guessed.
 
-Role in the honesty contract (ADOPTION_NOTES.md §2.2, assessment P0-6/P1-6):
+Role in the honesty contract:
 the CAS gives objective per-step verdicts for a student's working. Where SymPy
 cannot parse or cannot decide, the verdict is ``unknown`` — it is never
 fabricated. This module does NOT replace the LLM diagnosis; it is independent

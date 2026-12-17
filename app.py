@@ -1,10 +1,12 @@
 """Pathfinder AI student and teacher workspaces."""
 
+import auth
 from contextlib import closing, contextmanager
 from datetime import date
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -32,9 +34,11 @@ from store import (
     gap_profile,
     init_db,
     list_classes,
+    mastery,
     mistake_details,
     mistake_history,
     practice_on,
+    record_attempt,
     record_practice,
     register_student,
     repeat_error_rate,
@@ -43,11 +47,14 @@ from store import (
     save_review,
 )
 import ui
+from verifier import verify_work
 from vision import from_sample, from_text, parse_photo
 
 ROOT = Path(__file__).resolve().parent
 STUDENT_PAGES = {"diagnose": ("诊断台", "target"), "path": ("复习路径", "route"), "history": ("错题档案", "book_2")}
 TEACHER_PAGES = {"class": ("班级学情", "grid_view"), "review": ("复核队列", "fact_check")}
+PAGE_ROLES = {**{page: "student" for page in STUDENT_PAGES},
+              **{page: "teacher" for page in TEACHER_PAGES}}
 SAMPLE_NAMES = {
     "alg_distributive": "数学 · 分配律漏乘",
     "alg_fraction_add": "数学 · 异分母分数相加",
@@ -78,12 +85,15 @@ def navigate(page: str) -> None:
 
 
 def navigation(conn) -> None:
+    role = st.session_state.get("role", "student")
     with st.sidebar:
         ui.brand()
         for label, page_group, key in (
             ("学生工作台", STUDENT_PAGES, "student_nav"),
             ("教师工作台", TEACHER_PAGES, "teacher_nav"),
         ):
+            if auth.enabled() and not any(auth.can_access(role, page, PAGE_ROLES) for page in page_group):
+                continue
             st.html(f'<div class="pf-side-label">{label}</div>')
             with st.container(key=key):
                 for route, (name, icon) in page_group.items():
@@ -99,24 +109,27 @@ def navigation(conn) -> None:
             f'<strong>{ui.e(student_id)}</strong>{ui.e(current_class or "未分班")}</div>'
         )
         with st.expander("学生资料"):
-            with st.form(f"switch_student_{student_id}", border=False):
-                student_value = st.text_input("学生编号", value=student_id, max_chars=50)
-                if st.form_submit_button("切换学生", width="stretch"):
-                    selected = student_value.strip()
-                    if not selected:
-                        st.error("请填写学生编号。")
-                    else:
-                        if selected != student_id:
-                            # Never let one student's photo/transcript/result leak into another's workspace.
-                            st.session_state.pop("transcript", None)
-                            st.session_state.pop("diagnosis", None)
-                            for key in list(st.session_state):
-                                if isinstance(key, str) and (
-                                    key.startswith("photo_upload_") or key.startswith("retake_")
-                                ):
-                                    st.session_state.pop(key, None)
-                        st.session_state.student_id = selected
-                        st.rerun()
+            if auth.enabled() and role != "teacher":
+                st.caption("当前为学生身份；如需切换学生，请用教师 PIN 登录。")
+            else:
+                with st.form(f"switch_student_{student_id}", border=False):
+                    student_value = st.text_input("学生编号", value=student_id, max_chars=50)
+                    if st.form_submit_button("切换学生", width="stretch"):
+                        selected = student_value.strip()
+                        if not selected:
+                            st.error("请填写学生编号。")
+                        else:
+                            if selected != student_id:
+                                # Never let one student's photo/transcript/result leak into another's workspace.
+                                st.session_state.pop("transcript", None)
+                                st.session_state.pop("diagnosis", None)
+                                for key in list(st.session_state):
+                                    if isinstance(key, str) and (
+                                        key.startswith("photo_upload_") or key.startswith("retake_")
+                                    ):
+                                        st.session_state.pop(key, None)
+                            st.session_state.student_id = selected
+                            st.rerun()
             with st.form(f"student_class_{student_id}", border=False):
                 class_value = st.text_input("当前学生的班级", value=current_class, max_chars=50)
                 if st.form_submit_button("保存班级", width="stretch"):
@@ -144,6 +157,17 @@ def valid_extension(data: bytes) -> str:
     return suffix
 
 
+def strip_exif(data: bytes, suffix: str) -> bytes:
+    """Re-encode the upload without EXIF (GPS/device names can identify a child)."""
+    with Image.open(BytesIO(data)) as image:
+        output = BytesIO()
+        if suffix == ".png":
+            image.convert("RGBA").save(output, format="PNG")
+        else:
+            image.convert("RGB").save(output, format="JPEG", quality=92)
+        return output.getvalue()
+
+
 @contextmanager
 def photo_for_diagnosis(data: bytes | None, suffix: str | None, db_path: Path):
     """Keep an upload only once a saved mistake references it."""
@@ -156,7 +180,7 @@ def photo_for_diagnosis(data: bytes | None, suffix: str | None, db_path: Path):
     path = folder / f"{uuid4().hex}{suffix}"
     saved = False
     try:
-        path.write_bytes(data)
+        path.write_bytes(strip_exif(data, suffix or ".jpg"))
         yield path
         saved = True
     finally:
@@ -282,7 +306,8 @@ def render_diagnosis(pipe, conn, student_id: str, db_path: Path) -> None:
                         # Unreadable photo transcripts are filtered at the input stage.
                         with photo_for_diagnosis(data, suffix, db_path) as path:
                             result = pipe.run(parsed, student_id=student_id,
-                                              image_path=str(path) if path else None, source=source,
+                                              image_path=str(path.relative_to(db_path.parent)) if path else None,
+                                              source=source,
                                               submission_key=submission_key)
                             if path and not result.get("mistake_id"):
                                 path.unlink(missing_ok=True)
@@ -307,6 +332,10 @@ def render_diagnosis(pipe, conn, student_id: str, db_path: Path) -> None:
 
 def render_result(pipe, result: dict, row) -> None:
     flags = result["flags"]
+    if result["status"] == "correct":
+        ui.notice("作答正确", "所有步骤通过确定性判分（SymPy），未记为错题，也不会进入薄弱点统计。", tone="neutral")
+        st.caption(ui.provider_name(flags["provider"]))
+        return
     if result["status"] != "ok":
         ui.notice("需要重新拍摄", ui.RETAKE.get(result["status"], ui.RETAKE["unreadable"]), tone="warn")
         st.caption(ui.provider_name(flags["provider"]))
@@ -339,6 +368,13 @@ def render_result(pipe, result: dict, row) -> None:
                   "教师会在复核时指定对应知识点，之后练习会自动出现，无需你操作。", tone="warn")
 
     ui.question(result["question"], result["steps"], result["broken_step"])
+    cas_verdicts = flags.get("cas_verdicts") or []
+    if cas_verdicts:
+        marks = {"pass": "通过", "fail": "不成立", "unknown": "无法判定"}
+        shown = " · ".join(f"第 {i + 1} 步 {marks.get(v, v)}" for i, v in enumerate(cas_verdicts))
+        st.caption(f"确定性判分（SymPy）：{shown}")
+        if flags.get("cas_conflict"):
+            ui.notice("判分证据冲突", "确定性判分认为被指认的步骤成立，本条已转教师复核，未按模型结论定案。", tone="warn")
     if result["explanation"]:
         ui.notice("断点分析", result["explanation"])
     if can_practice and node:
@@ -358,9 +394,12 @@ def render_path(pipe, conn, student_id: str) -> None:
     completed = completed_practice(conn, student_id)
     max_per_day = pipe.cfg.max_practice_per_day
     studied = practice_on(conn, student_id, today)
+    verified_passes = sum(
+        1 for row in conn.execute("SELECT DISTINCT mistake_id, item_id FROM practice_log WHERE result='pass'")
+    )
     ui.stats([
         ("本轮待练", str(pending), "来自课程题库"),
-        ("累计已掌握", str(sum(map(len, completed.values()))), "自评记录"),
+        ("已通过作答", str(verified_passes), "由确定性判分或作答记录确认"),
         ("今日已练", f"{len(studied)} / {max_per_day}", "每天的练习限量"),
     ])
     if not pending:
@@ -368,7 +407,7 @@ def render_path(pipe, conn, student_id: str) -> None:
         st.button("返回诊断台", on_click=navigate, args=("diagnose",))
         return
 
-    st.caption("到期后可记录掌握情况。选择「再练一次」会保留该题。同一天做同一题只计一次。")
+    st.caption("到期后写出你的答案并提交；SymPy 只判定能判的等式，无法判定时记为「无法判定」而非猜对。同一天做同一题只计一次。")
     for block in blocks:
         day = block["day"]
         due = date.fromisoformat(block["date"])
@@ -379,23 +418,35 @@ def render_path(pipe, conn, student_id: str) -> None:
                 st.caption("当天暂无待练。")
             for item in block["items"]:
                 ui.practice_header(item)
+                kp = item.get("knowledge_point")
+                verified = mastery(conn, student_id, kp) if kp else None
+                if verified:
+                    st.caption(f"已验证作答 {verified['correct']}/{verified['attempts']} · 掌握度 {verified['level']:.0%}")
                 if item.get("solution"):
                     with st.expander("查看参考解法"):
                         st.markdown(item["solution"])
                 assignment = (item["mistake_id"], item["item_id"])
                 key = f"{assignment[0]}_{assignment[1]}_{day}"
                 available = due <= today and (len(studied) < max_per_day or assignment in studied)
+                answer = st.text_input("我的答案（写出完整等式或推导）", key=f"answer_{key}")
                 with st.container(horizontal=True):
-                    mastered = st.button("已掌握", key=f"pass_{key}", icon=":material/check:", disabled=not available)
+                    graded = st.button("提交作答", key=f"grade_{key}", icon=":material/check:",
+                                       disabled=not available or not answer.strip())
                     retry = st.button("再练一次", key=f"again_{key}", disabled=not available)
-                if mastered or retry:
-                    recorded = record_practice(conn, *assignment, day, "pass" if mastered else "retry",
-                                               max_per_day=max_per_day, not_before=due)
-                    if recorded:
-                        message = "已记录掌握情况。" if mastered else "已记录，题目保留在待练路径中。"
+                if graded:
+                    checked = verify_work(item.get("text", ""), [answer.strip()])
+                    verdict = checked.verdicts[0].verdict if checked.verdicts else "unknown"
+                    if record_attempt(conn, *assignment, answer.strip(), verdict, day,
+                                      max_per_day=max_per_day, not_before=due):
+                        label = {"pass": "判分通过", "fail": "这一步不成立", "unknown": "无法自动判定，已记录为待复核"}[verdict]
+                        st.session_state.workspace_notice = f"作答已记录：{label}。"
                     else:
-                        message = "练习状态已更新，请查看今天的进度。"
-                    st.session_state.workspace_notice = message
+                        st.session_state.workspace_notice = "今日练习上限已到，请明天再试。"
+                    st.rerun()
+                if retry:
+                    if record_practice(conn, *assignment, day, "retry",
+                                       max_per_day=max_per_day, not_before=due):
+                        st.session_state.workspace_notice = "已记录，本题保留在待练路径中。"
                     st.rerun()
 
 
@@ -421,7 +472,9 @@ def show_case(row, *, photo_dir: Path, teacher: bool = False) -> None:
     ui.question(row["question_text"], (row["steps"] or "").splitlines(), row["broken_step"])
     if row["image_path"]:
         try:
-            photo = Path(row["image_path"]).resolve()
+            stored_path = Path(row["image_path"])
+            photo = (stored_path if stored_path.is_absolute()
+                     else photo_dir / stored_path).resolve()
             stored = photo.is_relative_to(photo_dir.resolve()) and photo.is_file()
         except (OSError, RuntimeError):
             stored = False
@@ -477,6 +530,9 @@ def class_filter(conn, key: str):
 
 
 def render_class(pipe, conn) -> None:
+    if auth.enabled() and st.session_state.get("role") != "teacher":
+        st.error("当前身份无权查看教师工作台。")
+        return
     ui.heading("班级学情", "按课程知识点查看错题集中在哪些环节。")
     class_id = class_filter(conn, "class_filter")
     heat = class_heatmap(conn, class_id, by_error=True)
@@ -496,6 +552,9 @@ def render_class(pipe, conn) -> None:
 
 
 def render_review(pipe, conn, photo_dir: Path) -> None:
+    if auth.enabled() and st.session_state.get("role") != "teacher":
+        st.error("当前身份无权查看教师工作台。")
+        return
     ui.heading("复核队列", "核对原题和学生步骤，记录确认或退回意见。")
     class_id = class_filter(conn, "review_class_filter")
     category = st.radio("复核状态", ["待处理", "已处理"], horizontal=True)
@@ -537,13 +596,36 @@ def render_review(pipe, conn, photo_dir: Path) -> None:
                     st.rerun()
 
 
+def render_login() -> None:
+    ui.hero()
+    ui.heading("登录", "输入本机 PIN 后进入对应工作台。PIN 只存在于本机 .env。")
+    with st.form("auth_login", border=False):
+        role = st.radio("身份", list(auth.ROLES), format_func=auth.ROLE_LABELS.get)
+        pin = st.text_input("PIN", type="password")
+        if st.form_submit_button("进入工作台", type="primary"):
+            if auth.verify_pin(role, pin):
+                st.session_state.role = role
+                if role == "student":
+                    st.session_state.student_id = os.getenv("PATHFINDER_STUDENT_ID", "student-01")
+                st.session_state.page = "diagnose" if role == "student" else "class"
+                st.rerun()
+            st.error("PIN 不正确，请重试。")
+
+
 def main() -> None:
     st.set_page_config(page_title="Pathfinder AI · 错题导航", page_icon="🧭", layout="wide")
     ui.setup()
     if "pipeline" not in st.session_state:
         st.session_state.pipeline = Pipeline(Config.from_env())
     pipe = st.session_state.pipeline
+    role = st.session_state.setdefault("role", "guest" if auth.enabled() else "student")
+    if auth.enabled() and role not in auth.ROLES:
+        render_login()
+        return
     st.session_state.setdefault("page", "diagnose")
+    if auth.enabled() and not auth.can_access(role, st.session_state.page, PAGE_ROLES):
+        st.session_state.page = next(iter(auth.allowed_pages(role, PAGE_ROLES)))
+        st.rerun()
     student_id = st.session_state.setdefault("student_id", "student-01")
     page = st.session_state.page
     if page in STUDENT_PAGES:

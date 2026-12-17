@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
-traces/*.log
-proposal/**/.cache/
-proposal/**/.slidep/
+traces/
+uploads/
+
+*.egg-info/

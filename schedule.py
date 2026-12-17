@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Dict, List, Optional
 
-SEVERITY = {"conceptual": 3, "procedural": 2, "careless": 1, "unreadable": 0}
+SEVERITY = {"conceptual": 3, "procedural": 2, "careless": 1, "unreadable": 0, "correct": 0}
 DAYS = (1, 3, 7)
 
 
@@ -18,9 +18,18 @@ def recency_weight(days_since: int) -> float:
     return 0.5
 
 
-def risk(repeat_count: int, days_since: int, error_type: str, cleared_count: int = 0) -> float:
+def risk(repeat_count: int, days_since: int, error_type: str, cleared_count: int = 0,
+         mastery: float | None = None) -> float:
+    """Risk from verified evidence, never from an irreversible self-rating.
+
+    ``mastery`` comes from CAS-graded answer sequences. When it is absent we
+    fall back to a saturated estimate from cleared items (legacy data), so the
+    score can never be driven arbitrarily close to zero by repeated clicks.
+    """
     base = max(1, int(repeat_count)) * recency_weight(int(days_since)) * SEVERITY.get(error_type, 1)
-    return round(base * (0.5 ** int(cleared_count)), 4)
+    level = mastery if mastery is not None else min(1.0, max(0, int(cleared_count)) / 3)
+    level = min(1.0, max(0.0, float(level)))
+    return round(base * (1 - 0.6 * level), 4)
 
 
 @dataclass
@@ -32,10 +41,11 @@ class Gap:
     cleared_count: int = 0
     items: List[Dict[str, str]] = field(default_factory=list)
     completed_items: set[str] = field(default_factory=set)
+    mastery: Optional[float] = None
 
     @property
     def risk_score(self) -> float:
-        return risk(self.repeat_count, self.days_since, self.error_type, self.cleared_count)
+        return risk(self.repeat_count, self.days_since, self.error_type, self.cleared_count, self.mastery)
 
 
 def rank_gaps(gaps: List[Gap]) -> List[Gap]:

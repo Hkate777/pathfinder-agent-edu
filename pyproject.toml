@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pathfinder-agent"
+version = "0.2.0"
+description = "Honest wrong-answer diagnosis with deterministic CAS evidence"
+requires-python = ">=3.11"
+dependencies = [
+  "streamlit>=1.65",
+  "python-dotenv>=1.0",
+  "requests>=2.31",
+  "pillow>=10.0",
+  "sympy>=1.13",
+]
+
+[project.optional-dependencies]
+semantic = ["sentence-transformers>=3.0"]
+
+[tool.setuptools]
+py-modules = []

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -21,10 +22,19 @@ from vision import from_sample
 
 ROOT = Path(__file__).resolve().parent
 SUITE_NOTES = {
-    "samples": "Repository demo transcripts with fixture labels. Rules were developed using these examples.",
+    "samples": "Repository demo transcripts with fixture labels. Rules were developed using these examples — "
+               "100% here verifies wiring only, never generalisation.",
     "parsing": "Routing of provided non-ok parse statuses. No photos are processed.",
     "challenge": "Separately authored synthetic classroom transcripts with author-specified references. "
                  "They have no independent teacher validation.",
+    "held_out": "Frozen, author-authored hold-out. Independent of dev rules/samples/KB practice by the "
+                "isolation gate, but NOT teacher-validated — a generalisation signal only.",
+}
+SUITE_FILES = {
+    "samples": "samples/*.json",
+    "parsing": "samples/*.json",
+    "challenge": "evaluation/classroom_challenge.json",
+    "held_out": "evaluation/held_out.json",
 }
 
 
@@ -39,8 +49,9 @@ def load_samples() -> List[Dict[str, Any]]:
 
 
 def suite_samples(suite: str) -> list[dict]:
-    if suite == "challenge":
-        return json.loads((ROOT / "evaluation" / "classroom_challenge.json").read_text(encoding="utf-8"))["cases"]
+    if suite in ("challenge", "held_out"):
+        name = "classroom_challenge.json" if suite == "challenge" else "held_out.json"
+        return json.loads((ROOT / "evaluation" / name).read_text(encoding="utf-8"))["cases"]
     samples = load_samples()
     if suite == "parsing":
         return [case for case in samples if not from_sample(case).ok]
@@ -138,6 +149,8 @@ def metric_counts(rows: list[dict]) -> dict[str, tuple[int, int]]:
 def main(argv: List[str] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--set", default="samples", choices=SUITE_NOTES)
+    ap.add_argument("--no-hint", action="store_true",
+                    help="ablate the rule-route knowledge-point hint (measures confirmation bias)")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--offline", action="store_true", help="use the deterministic baseline (default)")
     mode.add_argument("--online", action="store_true", help="run the configured text and embedding models")
@@ -150,9 +163,25 @@ def main(argv: List[str] = None) -> int:
     samples = suite_samples(args.set)
     if not samples:
         ap.error("No cases available for the requested set.")
-    pipe = Pipeline(cfg, force_offline=not args.online)
+    pipe = Pipeline(cfg, force_offline=not args.online, use_hint=not args.no_hint)
     rows = [score_one(pipe, sample) for sample in samples]
-    summary = [f"Set = {args.set}", f"Provider = {pipe.provider.name}", SUITE_NOTES[args.set], f"Cases = {len(rows)}"]
+    suite_file = ROOT / SUITE_FILES[args.set]
+    if suite_file.is_file():
+        data_hash = hashlib.sha256(suite_file.read_bytes()).hexdigest()[:16]
+    else:
+        data_hash = hashlib.sha256(
+            "".join(p.read_text(encoding="utf-8") for p in sorted(ROOT.glob("samples/*.json"))).encode()
+        ).hexdigest()[:16]
+    summary = [
+        f"Set = {args.set}",
+        f"Provider = {pipe.provider.name}",
+        f"Mode = {'online' if args.online else 'offline-baseline'}",
+        f"Hint = {'off (ablated)' if args.no_hint else 'on (rule route only)'}",
+        f"Date = {utc_now().isoformat(timespec='seconds')}",
+        f"Data hash = {data_hash} ({SUITE_FILES[args.set]})",
+        SUITE_NOTES[args.set],
+        f"Cases = {len(rows)}",
+    ]
     print("\n".join(summary))
     print(f"{'Sample':<31} {'Reference':<14} {'Route':<13} {'Step':<8}")
     for row in rows:

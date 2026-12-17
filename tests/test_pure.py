@@ -38,7 +38,7 @@ def kb_paths():
 
 class TestTaxonomy(unittest.TestCase):
     def test_closed_set(self):
-        self.assertEqual(set(ERROR_TYPES), {"conceptual", "procedural", "careless", "unreadable"})
+        self.assertEqual(set(ERROR_TYPES), {"conceptual", "procedural", "careless", "unreadable", "correct"})
 
     def test_severity_covers_every_type(self):
         for t in ERROR_TYPES:

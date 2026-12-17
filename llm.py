@@ -29,17 +29,19 @@ from typing import Any, Dict, Iterable, List, Optional
 import requests
 from dotenv import dotenv_values
 
-ERROR_TYPES = ("conceptual", "procedural", "careless", "unreadable")
+ERROR_TYPES = ("conceptual", "procedural", "careless", "unreadable", "correct")
 
 DIAGNOSE_SYSTEM = (
     "You are a mathematics and science diagnosis engine for school-level work. "
     "Given a question and the student's own working steps, locate the FIRST step where the "
     "reasoning broke, classify the error, and explain it in one or two sentences in the question's language. "
     "Reply with JSON only, matching this schema:\n"
-    '{"broken_step": str, "error_type": "conceptual"|"procedural"|"careless"|"unreadable", '
+    '{"broken_step": str|null, "error_type": "conceptual"|"procedural"|"careless"|"unreadable"|"correct", '
     '"knowledge_point_hint": str, "confidence": float, "explanation": str}\n'
     "error_type is a closed set: conceptual = wrong idea, procedural = right idea executed wrongly, "
-    "careless = arithmetic or sign slip, unreadable = the work cannot be read. "
+    "careless = arithmetic or sign slip, unreadable = the work cannot be read, "
+    "correct = every step is valid and the work reaches the right answer. "
+    "For correct work set broken_step to null and error_type to correct; do not invent an error. "
     "Quote broken_step exactly as written by the student. If the work cannot be read, say so."
 )
 
@@ -99,6 +101,10 @@ class Config:
     grounding_threshold: float = 0.42
     confidence_review: float = 0.60
     max_practice_per_day: int = 3
+    # Deterministic CAS cross-check and diagnosis-hint ablation (both default on,
+    # the latter can be disabled for evaluation without changing the baseline).
+    cas_verify: bool = True
+    use_hint: bool = True
     db_path: str = "data/pathfinder.db"
     kb_path: str = "knowledge_base/knowledge_points.json"
     matchers_path: str = "knowledge_base/matchers.json"
@@ -138,6 +144,8 @@ class Config:
             grounding_threshold=f("GROUNDING_THRESHOLD", 0.42),
             confidence_review=f("CONFIDENCE_REVIEW", 0.60),
             max_practice_per_day=max(1, int(f("MAX_PRACTICE_PER_DAY", 3))),
+            cas_verify=value("CAS_VERIFY", "1").lower() not in ("0", "false", "no"),
+            use_hint=value("GROUNDING_HINT", "1").lower() not in ("0", "false", "no"),
             db_path=value("DB_PATH", "data/pathfinder.db"),
             kb_path=value("KB_PATH", "knowledge_base/knowledge_points.json"),
             matchers_path=value("MATCHERS_PATH", "knowledge_base/matchers.json"),

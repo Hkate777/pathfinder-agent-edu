@@ -1,7 +1,7 @@
 """Dataset ingestion: public-licensed math datasets -> project case format.
 
-Implements the adoption decisions from ADOPTION_NOTES.md §2.1 and the
-pre-ingest validation from HK-plan v1.1 §4.3:
+Dataset ingestion rules (license archived next to the data, no fabricated
+misconception labels, dry-run by default):
   * license archived next to the data (non-negotiable)
   * these datasets carry NO misconception labels — knowledge_point stays null
     until teacher annotation (they feed practice/eval layers, not the rule KB)
@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "knowledge_base" / "imports"
 
-# Registry: only A-tier (commercially usable) datasets per HK-plan §0/§4.
+# Registry: only A-tier (commercially usable) datasets.
 DATASETS = {
     "gsm8k": {
         "title": "GSM8K (OpenAI)",
@@ -126,7 +126,7 @@ def run(dataset: str, from_file: Path | None, download: bool, limit: int, write:
         f"  usable: {len(records)}  skipped: {skipped}  limit: {limit or 'none'}\n"
         f"  would write:\n"
         f"    {target / 'items.jsonl'}   ({len(records)} items, knowledge_point=null until annotation)\n"
-        f"    {target / 'LICENSE.md'}    (license archived per HK-plan §4.3)\n"
+        f"    {target / 'LICENSE.md'}    (license archived at ingest time)\n"
         f"  NOTE: no misconception labels — do not feed the rule KB without teacher annotation."
     )
     print(summary)
@@ -144,8 +144,8 @@ def run(dataset: str, from_file: Path | None, download: bool, limit: int, write:
         f"- Source: {meta['source_url']}\n"
         f"- Ingested: {utc_now()}\n"
         f"- Items: {len(records)} (from {from_file})\n\n"
-        f"Per HK-plan §0/§4.3: license archived at ingest time; commercial use allowed "
-        f"under the license; attribution obligations must be preserved downstream.\n",
+        f"License archived at ingest time; commercial use allowed under the license; "
+        f"attribution obligations must be preserved downstream.\n",
         encoding="utf-8",
     )
     print(f"[ingest] WROTE {len(records)} items -> {target}")

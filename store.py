@@ -62,6 +62,16 @@ CREATE TABLE IF NOT EXISTS submissions (
     mistake_id INTEGER NOT NULL REFERENCES mistakes(id),
     created_at TEXT NOT NULL
 );
+-- Verified practice attempts. A later failure is allowed after an earlier pass:
+-- mastery is a sequence, not an irreversible self-report.
+CREATE TABLE IF NOT EXISTS practice_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mistake_id INTEGER NOT NULL REFERENCES mistakes(id),
+    item_id TEXT NOT NULL,
+    answer TEXT,
+    verdict TEXT NOT NULL CHECK(verdict IN ('pass', 'fail', 'unknown')),
+    logged_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS mistakes_student ON mistakes(student_id, id);
 CREATE INDEX IF NOT EXISTS practice_by_mistake ON practice_log(mistake_id, item_id, result);
 """
@@ -79,16 +89,47 @@ def parse_timestamp(value: str) -> Optional[datetime]:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
+SCHEMA_VERSION = 1
+
+
 def connect(db_path: str) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version < SCHEMA_VERSION:
+        # Legacy rows mixed naive and aware timestamps. Normalise in place once
+        # so date maths and the isolation/retention scripts see one format.
+        for table, column in (
+            ("mistakes", "created_at"),
+            ("practice_log", "logged_at"),
+            ("practice_attempts", "logged_at"),
+            ("teacher_reviews", "reviewed_at"),
+            ("teacher_kp_override", "decided_at"),
+            ("submissions", "created_at"),
+        ):
+            try:
+                rows = conn.execute(
+                    f"SELECT rowid, {column} AS stamped FROM {table} "
+                    f"WHERE {column} IS NOT NULL AND {column} NOT LIKE '%+%' "
+                    f"AND {column} NOT LIKE '%Z'"
+                ).fetchall()
+                for row in rows:
+                    conn.execute(
+                        f"UPDATE {table} SET {column}=? WHERE rowid=?",
+                        (f"{row[1]}+00:00", row[0]),
+                    )
+            except sqlite3.OperationalError:  # table absent in an older database
+                continue
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
 
 
@@ -189,14 +230,58 @@ def record_practice(
         cur = conn.execute(
             """INSERT INTO practice_log (mistake_id, item_id, due_day, result, logged_at)
                SELECT ?, ?, ?, ?, ?
-               WHERE EXISTS (SELECT 1 FROM mistakes WHERE id=?)
-                 AND NOT EXISTS (
-                   SELECT 1 FROM practice_log WHERE mistake_id=? AND item_id=? AND result='pass'
-                 )""",
-            (mistake_id, item_id, due_day, result, now.isoformat(timespec="seconds"),
-             mistake_id, mistake_id, item_id),
+               WHERE EXISTS (SELECT 1 FROM mistakes WHERE id=?)""",
+            (mistake_id, item_id, due_day, result, now.isoformat(timespec="seconds"), mistake_id),
         )
     return cur.rowcount == 1
+
+
+def record_attempt(
+    conn: sqlite3.Connection, mistake_id: int, item_id: str, answer: str, verdict: str,
+    due_day: int, *, max_per_day: Optional[int] = None, not_before: Optional[date] = None,
+) -> bool:
+    """Log a CAS/CAS-assisted answer attempt; verdict is pass/fail/unknown."""
+    if verdict not in ("pass", "fail", "unknown"):
+        raise ValueError("verdict must be pass, fail or unknown")
+    if not record_practice(conn, mistake_id, item_id, due_day,
+                           "pass" if verdict == "pass" else "retry",
+                           max_per_day=max_per_day, not_before=not_before):
+        return False
+    conn.execute(
+        """INSERT INTO practice_attempts (mistake_id, item_id, answer, verdict, logged_at)
+           VALUES (?, ?, ?, ?, ?)""",
+        (mistake_id, item_id, answer, verdict, utc_now().isoformat(timespec="seconds")),
+    )
+    conn.commit()
+    return True
+
+
+def mastery(conn: sqlite3.Connection, student_id: str, knowledge_point: str) -> Optional[Dict[str, Any]]:
+    """Mastery estimated from a recency-weighted sequence of verified attempts.
+
+    Unknown CAS verdicts are recorded but excluded from the denominator: an
+    unsupported answer is not evidence of non-mastery.
+    """
+    rows = conn.execute(
+        """SELECT a.verdict FROM practice_attempts a
+           JOIN mistakes m ON m.id=a.mistake_id
+           LEFT JOIN teacher_kp_override o ON o.mistake_id=m.id
+           WHERE m.student_id=? AND COALESCE(o.knowledge_point_id, m.knowledge_point_id)=?
+           ORDER BY a.id DESC LIMIT 8""",
+        (student_id, knowledge_point),
+    ).fetchall()
+    if not rows:
+        return None
+    known = [(2 ** (len(rows) - 1 - i), row["verdict"])
+             for i, row in enumerate(rows) if row["verdict"] != "unknown"]
+    denominator = sum(weight for weight, _ in known)
+    correct = sum(weight for weight, verdict in known if verdict == "pass")
+    return {
+        "attempts": len(rows),
+        "correct": sum(1 for _, verdict in known if verdict == "pass"),
+        "level": round(correct / denominator, 3) if denominator else 0.0,
+        "last": rows[0]["verdict"],
+    }
 
 
 def practice_on(conn: sqlite3.Connection, student_id: str, day: date) -> set[tuple[int, str]]:
@@ -334,6 +419,9 @@ def gap_profile(conn: sqlite3.Connection, student_id: str) -> List[Dict[str, Any
             (student_id, entry["knowledge_point"]),
         ).fetchone()["c"]
         entry["cleared_count"] = cleared
+        verified = mastery(conn, student_id, kp)
+        entry["mastery"] = verified["level"] if verified else None
+        entry["attempts"] = verified["attempts"] if verified else 0
         entry["days_since"] = max(0, (now - entry["last_seen"]).days)
         entry["last_seen"] = entry["last_seen"].isoformat(timespec="seconds")
     return sorted(profile.values(), key=lambda e: -e["repeat_count"])
@@ -394,3 +482,27 @@ def class_heatmap(
         for entry in result:
             del entry["error_types"]
     return result
+
+
+def delete_mistake(conn: sqlite3.Connection, mistake_id: int) -> bool:
+    """Remove one mistake and every dependent row; returns False if not found."""
+    if conn.execute("SELECT 1 FROM mistakes WHERE id=?", (mistake_id,)).fetchone() is None:
+        return False
+    with conn:
+        for table in ("practice_attempts", "practice_log", "teacher_reviews",
+                      "teacher_kp_override", "mistake_details", "submissions"):
+            conn.execute(f"DELETE FROM {table} WHERE mistake_id=?", (mistake_id,))
+        # submissions has no FK cascade and is keyed by mistake_id in our schema
+        conn.execute("DELETE FROM submissions WHERE mistake_id=?", (mistake_id,))
+        conn.execute("DELETE FROM mistakes WHERE id=?", (mistake_id,))
+    return True
+
+
+def purge_student(conn: sqlite3.Connection, student_id: str) -> int:
+    """Delete a student's entire history; returns the number of removed mistakes."""
+    ids = [row[0] for row in conn.execute("SELECT id FROM mistakes WHERE student_id=?", (student_id,))]
+    with conn:
+        for mistake_id in ids:
+            delete_mistake(conn, mistake_id)
+        conn.execute("DELETE FROM students WHERE id=?", (student_id,))
+    return len(ids)
